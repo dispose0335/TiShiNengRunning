@@ -12,6 +12,7 @@ from tsnClient import tsnPasswordAuthServer, getTsnClientById
 from tsnRunServer import TsnRunServer, TsnRunType
 from spiderServer import startSpider
 from validCountServer import crawl_valid_count_for_account
+from runStatsServer import crawl_run_stats_for_account
 
 def getClient():
     tsn = TiShiNengPrivate(1, 1, '', False, str(uuid.uuid4()), 'Xiaomi', '25053RT47C', '')
@@ -41,6 +42,7 @@ class TsnCliManager:
         print('4. 爬取路径数据')
         print('5. 更新人脸图片')
         print('6. 查询跑步有效次数和里程')
+        print('7. 查看已跑里程与今日提交数据')
         print('0. 退出系统')
         print('=' * 60)
 
@@ -433,12 +435,60 @@ class TsnCliManager:
             logger.exception(e)
             print(f'❌ 操作失败: {str(e)}')
 
+    async def query_run_stats(self):
+        self.print_header('查看已跑里程与今日提交数据')
+        try:
+            async for db in get_db():
+                stmt = select(TsnAccount_Model).options(selectinload(TsnAccount_Model.school))
+                result = await db.execute(stmt)
+                accounts = result.scalars().all()
+                if not accounts:
+                    print('❌ 没有可用的账号，请先授权账号')
+                    return
+                print('\n请选择要查询的账号:')
+                print('-' * 60)
+                for idx, account in enumerate(accounts, 1):
+                    school_name = account.school.school_name if account.school else '未知学校'
+                    sys_type = '公版' if account.school and account.school.sys_type == 2 else '私版'
+                    print(f'{idx}. {account.username} - {school_name} ({sys_type})')
+                print('-' * 60)
+                try:
+                    choice = input('\n请输入账号编号 (0=取消): ').strip()
+                    if choice == '0':
+                        return
+                    account_idx = int(choice) - 1
+                    if account_idx < 0 or account_idx >= len(accounts):
+                        print('❌ 无效的账号编号')
+                        return
+                    selected_account = accounts[account_idx]
+                    school_name = selected_account.school.school_name if selected_account.school else '未知学校'
+                    print(f'\n已选择账号: {selected_account.username} - {school_name}')
+                except ValueError:
+                    print('❌ 请输入有效的数字')
+                    return
+                print('\n正在查询已跑里程与今日提交数据...')
+                try:
+                    stats = await crawl_run_stats_for_account(selected_account.id)
+                    print('\n' + '=' * 60)
+                    print(f'  账号: {selected_account.username}')
+                    print(f'  学校: {school_name}')
+                    print('-' * 60)
+                    print(stats)
+                    print('=' * 60)
+                    print('\n✅ 查询完成！')
+                except Exception as e:
+                    logger.exception(e)
+                    print(f'\n❌ 查询失败: {str(e)}')
+        except Exception as e:
+            logger.exception(e)
+            print(f'❌ 操作失败: {str(e)}')
+
     async def run(self):
         await init_db()
         print('\n欢迎使用 TiShiNeng 管理系统!')
         while self.running:
             self.print_menu()
-            choice = input('\n请选择操作 (0-6): ').strip()
+            choice = input('\n请选择操作 (0-7): ').strip()
             if choice == '1':
                 await self.update_school_list()
             elif choice == '2':
@@ -451,6 +501,8 @@ class TsnCliManager:
                 await self.update_face_images()
             elif choice == '6':
                 await self.query_running_distance()
+            elif choice == '7':
+                await self.query_run_stats()
             elif choice == '0':
                 print('\n感谢使用，再见!')
                 self.running = False
