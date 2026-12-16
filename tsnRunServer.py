@@ -32,6 +32,36 @@ def seconds_to_time_format(total_seconds):
     time_formatted = '{:02d}:{:02d}:{:02d}'.format(hours, minutes, seconds)
     return time_formatted
 
+
+_FACE_IMAGE_EXTENSIONS = {
+    'JPEG': '.jpg',
+    'MPO': '.jpg',
+    'PNG': '.png',
+    'WEBP': '.webp',
+    'GIF': '.gif',
+    'BMP': '.bmp',
+}
+
+
+def detect_image_extension(image_bytes: bytes):
+    """按真实内容校验图片并返回扩展名，无法解码时返回 None。"""
+    if not image_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            image_format = (image.format or '').upper()
+            image.load()
+    except Exception:
+        return None
+    return _FACE_IMAGE_EXTENSIONS.get(image_format, f'.{image_format.lower() or "img"}')
+
+
+def safe_face_file_stem(value) -> str:
+    """只保留文件名安全字符，避免记录 id 中的路径分隔符影响落盘位置。"""
+    stem = ''.join(ch for ch in str(value) if ch.isalnum() or ch in ('-', '_'))
+    return stem or 'face'
+
+
 class TsnRunServer:
 
     def __init__(self, accountId: int, runKiloMeter: float, logRunType: TsnRunType):
@@ -111,13 +141,12 @@ class TsnRunServer:
     async def getFaceImage(self):
         face_dir = Path('face_images') / str(self.accountModel.school_id) / str(self.accountModel.user_id)
         face_dir.mkdir(parents=True, exist_ok=True)
-        existing_images = list(face_dir.glob('*.jpg')) + list(face_dir.glob('*.png'))
-        if existing_images:
-            selected_image = random.choice(existing_images)
-            logger.info(f'使用本地人脸图片: {selected_image}')
-            with open(selected_image, 'rb') as f:
-                return f.read()
-        logger.info('本地没有人脸图片，从服务器获取...')
+        cached_images = self._load_cached_face_images(face_dir)
+        if cached_images:
+            selected_path, selected_data = random.choice(cached_images)
+            logger.info(f'使用本地人脸图片: {selected_path}')
+            return selected_data
+        logger.info('本地没有可用的人脸图片，从服务器获取...')
         face_list_resp = await self.tsnClient.listBasUserImageFace()
         logger.info(f'API返回数据: {face_list_resp}')
         if not face_list_resp:
@@ -126,37 +155,65 @@ class TsnRunServer:
         if not face_data or len(face_data) == 0:
             raise TiShiNengError('该账号没有人脸图片记录，请先在APP中上传人脸照片', 20002)
         download_count = 0
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, headers={'User-Agent': 'okhttp/4.9.0'}) as client:
             for idx, face_item in enumerate(face_data):
                 image_url = face_item.get('imageRouteUrl')
                 if not image_url:
                     continue
+                if image_url.startswith('//'):
+                    image_url = 'https:' + image_url
                 try:
                     logger.info(f'下载人脸图片 {idx + 1}/{len(face_data)}: {image_url}')
-                    resp = await client.get(image_url, timeout=30.0)
-                    if resp.status_code == 200:
-                        image_id = face_item.get('id', f'face_{idx}')
-                        ext = '.jpg'
-                        if '.' in image_url:
-                            ext = '.' + image_url.rsplit('.', 1)[-1].split('?')[0]
-                        file_path = face_dir / f'{image_id}{ext}'
-                        with open(file_path, 'wb') as f:
-                            f.write(resp.content)
-                        logger.info(f'人脸图片已保存: {file_path}')
-                        download_count += 1
-                    else:
+                    resp = await client.get(image_url)
+                    if resp.status_code != 200:
                         logger.warning(f'下载失败，状态码: {resp.status_code}')
+                        continue
+                    ext = detect_image_extension(resp.content)
+                    if ext is None:
+                        logger.warning(f'下载内容不是有效图片，Content-Type: {resp.headers.get("content-type")}')
+                        continue
+                    raw_image_id = face_item.get('id')
+                    if raw_image_id is None or raw_image_id == '':
+                        raw_image_id = f'face_{idx}'
+                    file_path = face_dir / f'{safe_face_file_stem(raw_image_id)}{ext}'
+                    temp_path = file_path.with_name(file_path.name + '.tmp')
+                    try:
+                        temp_path.write_bytes(resp.content)
+                        temp_path.replace(file_path)
+                    except OSError as e:
+                        logger.error(f'保存人脸图片失败: {file_path}: {e}')
+                        temp_path.unlink(missing_ok=True)
+                        continue
+                    logger.info(f'人脸图片已保存: {file_path}')
+                    download_count += 1
                 except Exception as e:
                     logger.error(f'下载人脸图片失败: {e}')
                     continue
-        existing_images = list(face_dir.glob('*.jpg')) + list(face_dir.glob('*.png'))
-        if existing_images:
-            selected_image = random.choice(existing_images)
-            logger.info(f'使用刚下载的人脸图片: {selected_image} (共下载 {download_count} 张)')
-            with open(selected_image, 'rb') as f:
-                return f.read()
+        cached_images = self._load_cached_face_images(face_dir)
+        if cached_images:
+            selected_path, selected_data = random.choice(cached_images)
+            logger.info(f'使用刚下载的人脸图片: {selected_path} (共下载 {download_count} 张)')
+            return selected_data
         else:
             raise TiShiNengError(f'人脸图片下载失败，尝试下载 {len(face_data)} 张但都失败了，请检查网络连接', 20003)
+
+    @staticmethod
+    def _load_cached_face_images(face_dir: Path):
+        """只返回能正常解码的本地图片，跳过历史遗留的损坏文件或非图片文件。"""
+        images = []
+        for path in sorted(face_dir.iterdir()):
+            if not path.is_file():
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError as e:
+                logger.warning(f'读取本地人脸图片失败: {path}: {e}')
+                continue
+            if detect_image_extension(data):
+                images.append((path, data))
+            else:
+                logger.warning(f'忽略无效的本地人脸图片: {path}')
+        return images
 
     async def uploadFace(self, coordinates, sleep=0, faceType=1):
         if not self.isPublic:
